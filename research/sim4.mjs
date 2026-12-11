@@ -1,0 +1,189 @@
+// Fresh offline simulator v3 for the sharpest-dec11 build.
+// Slot-grouped replay: one decision round per (coin, slot), matching the real
+// harness (one batch per slot). Pending fills resolve at the first trade of the
+// coin at slot >= decideSlot+2; cancelled (refunded) if the coin completes first.
+// Slot-based exits (timeout / stale) run every slot for open positions.
+import { createReadStream } from 'node:fs';
+import { createGunzip } from 'node:zlib';
+import { createInterface } from 'node:readline';
+
+const KIT = process.env.HOME + '/workspace/makefun/kits/u-hamsyh-pump-fun-6h-paper-sprint-sharpest-cfe357b3/u-hamsyh-pump-fun-6h-paper-sprint-sharpest-cfe357b3-kit/dataset/events';
+const TX_FEE = 105000;
+const FEE = 0.0125;
+const START_CASH = 10e9;
+
+async function loadEvents() {
+  const events = [];
+  for (const part of ['part-00000.ndjson.gz', 'part-00001.ndjson.gz', 'part-00002.ndjson.gz']) {
+    const rl = createInterface({ input: createReadStream(KIT + '/' + part).pipe(createGunzip()), crlfDelay: Infinity });
+    for await (const line of rl) { if (line.trim()) events.push(JSON.parse(line)); }
+  }
+  return events;
+}
+function priceOf(e) { return Number(e.virtual_sol_reserves) / Number(e.virtual_token_reserves); }
+
+function run(events, strat) {
+  const coins = new Map();
+  let cash = START_CASH;
+  const pos = new Map();
+  const pending = new Map();
+  let pnl = 0;
+  const coinPnl = new Map();
+  const st = { entries: 0, coinsTraded: new Set(), roundTrips: 0, fills: 0, rejected: 0, completed: 0, stopped: 0, timeout: 0, flattened: 0, stale: 0, takes: 0 };
+  const decided = new Map();
+  let lastSlot = 0;
+
+  function closePos(mint, price, why) {
+    const p = pos.get(mint);
+    if (!p) return;
+    const net = Math.max(0, p.tokens * price * (1 - FEE) - TX_FEE);
+    cash += net;
+    const cp = net - p.cost;
+    pnl += cp; coinPnl.set(mint, (coinPnl.get(mint) || 0) + cp);
+    st.roundTrips++;
+    if (why === 'complete') st.completed++; else if (why === 'stop') st.stopped++;
+    else if (why === 'timeout') st.timeout++; else if (why === 'flatten') st.flattened++;
+    else if (why === 'stale') st.stale++; else if (why === 'take') st.takes++;
+    pos.delete(mint);
+  }
+
+  // Group events by slot.
+  const bySlot = new Map();
+  for (const ev of events) {
+    if (!bySlot.has(ev.slot)) bySlot.set(ev.slot, []);
+    bySlot.get(ev.slot).push(ev);
+  }
+  const slots = [...bySlot.keys()].sort((a, b) => a - b);
+
+  for (const slot of slots) {
+    const evs = bySlot.get(slot);
+    // First: creates + completes + trades bookkeeping, resolving pending fills.
+    for (const ev of evs) {
+      const mint = ev.mint;
+      if (ev.event === 'CreateEvent') {
+        coins.set(mint, { mint, createSlot: ev.slot, createPrice: priceOf(ev), peak: priceOf(ev), lastPrice: priceOf(ev), lastSlot: ev.slot, realSol: 0, trades: 0, complete: false, lastTradeSlot: ev.slot, buys: 0 });
+        continue;
+      }
+      const c = coins.get(mint);
+      if (!c) continue;
+      if (ev.event === 'CompleteEvent') {
+        c.complete = true;
+        const q = pending.get(mint);
+        if (q) { for (const f of q) if (f.side === 'buy') { cash += f.quote + TX_FEE; st.rejected++; } pending.delete(mint); }
+        if (pos.has(mint)) closePos(mint, c.lastPrice, 'complete');
+        continue;
+      }
+      if (ev.event !== 'TradeEvent') continue;
+      const trade = { slot: ev.slot, price: priceOf(ev), realSol: Number(ev.real_sol_reserves) / 1e9, isBuy: ev.is_buy };
+      // resolve pending fills for this coin at this trade (first trade at slot >= fillAfter)
+      const q = pending.get(mint);
+      if (q) {
+        while (q.length && q[0].fillAfter <= trade.slot) {
+          const f = q.shift();
+          if (f.side === 'buy') {
+            const tokens = f.quote * (1 - FEE) / trade.price;
+            let p = pos.get(mint);
+            if (!p) { p = { tokens: 0, cost: 0, entrySlot: trade.slot, entryPrice: trade.price, peak: trade.price }; pos.set(mint, p); }
+            p.tokens += tokens; p.cost += f.quote + TX_FEE;
+            if (trade.price > p.peak) p.peak = trade.price;
+            st.fills++;
+          } else {
+            const p = pos.get(mint);
+            if (p) {
+              const net = Math.max(0, p.tokens * trade.price * (1 - FEE) - TX_FEE);
+              cash += net;
+              const cp = net - p.cost;
+              pnl += cp; coinPnl.set(mint, (coinPnl.get(mint) || 0) + cp);
+              st.roundTrips++; st.fills++;
+              if (f.why === 'stop') st.stopped++; else if (f.why === 'timeout') st.timeout++;
+              else if (f.why === 'stale') st.stale++; else if (f.why === 'take') st.takes++;
+              pos.delete(mint);
+            }
+          }
+        }
+      }
+      if (c.complete) continue;
+      c.trades++; c.lastPrice = trade.price; c.lastSlot = trade.slot; c.realSol = trade.realSol; c.lastTradeSlot = trade.slot;
+      if (trade.price > c.peak) c.peak = trade.price;
+      if (trade.isBuy) c.buys++;
+      // strategy decision (once per coin per slot: use first trade of the slot only)
+      if (ev === evs.find(e => e.mint === mint && e.event === 'TradeEvent')) {
+        const orders = strat({ c, trade, pos: pos.get(mint), cash, slot, decided, openCount: pos.size, pendingBuy: (pending.get(mint) || []).some(f => f.side === 'buy') }) || [];
+        for (const o of orders) {
+          if (o.side === 'buy') {
+            const cap = 0.01 * trade.realSol * 1e9;
+            const quote = Math.min(o.quote, cap);
+            if (quote < 0.01e9 || cash < quote + TX_FEE) continue;
+            cash -= quote + TX_FEE;
+            const arr = pending.get(mint) || []; arr.push({ side: 'buy', quote, fillAfter: slot + 2 }); pending.set(mint, arr);
+            st.entries++; st.coinsTraded.add(mint);
+            decided.set(mint, (decided.get(mint) || 0) + 1);
+          } else if (o.side === 'sell' && pos.has(mint)) {
+            const arr = pending.get(mint) || []; arr.push({ side: 'sell', fillAfter: slot + 2, why: o.why || 'sell' }); pending.set(mint, arr);
+          }
+        }
+      }
+    }
+    // Slot-based exits for open positions (timeout / stale), decided every slot.
+    for (const [mint, p] of [...pos.entries()]) {
+      const c = coins.get(mint);
+      if (!c || c.complete) continue;
+      if ((pending.get(mint) || []).some(f => f.side === 'sell')) continue;
+      if (slot - p.entrySlot >= strat.maxHold) {
+        const arr = pending.get(mint) || []; arr.push({ side: 'sell', fillAfter: slot + 2, why: 'timeout' }); pending.set(mint, arr);
+      } else if (slot - c.lastTradeSlot >= strat.staleSlots) {
+        const arr = pending.get(mint) || []; arr.push({ side: 'sell', fillAfter: slot + 2, why: 'stale' }); pending.set(mint, arr);
+      }
+    }
+    lastSlot = slot;
+  }
+  for (const [mint, p] of [...pos.entries()]) closePos(mint, coins.get(mint).lastPrice, 'flatten');
+  const perCoin = [...coinPnl.values()];
+  const wins = perCoin.filter(x => x > 0).length;
+  const top3 = perCoin.length && pnl !== 0 ? [...perCoin].sort((a, b) => b - a).slice(0, 3).reduce((a, b) => a + b, 0) / pnl : 0;
+  return { pnlSol: pnl / 1e9, coins: st.coinsTraded.size, roundTrips: st.roundTrips, fills: st.fills, rejected: st.rejected, completed: st.completed, stopped: st.stopped, timeout: st.timeout, flattened: st.flattened, stale: st.stale, takes: st.takes, winRate: perCoin.length ? wins / perCoin.length : 0, top3 };
+}
+
+function floorScaleIn(P) {
+  const f = ({ c, trade, pos, cash, slot, decided, openCount, pendingBuy }) => {
+    const orders = [];
+    if (pos) {
+      if (trade.price > pos.peak) pos.peak = trade.price;
+      if (trade.price >= P.takeX * pos.entryPrice) { orders.push({ side: 'sell', why: 'take' }); return orders; }
+      if (trade.price <= P.stopFrac * pos.entryPrice) { orders.push({ side: 'sell', why: 'stop' }); return orders; }
+      if (slot - c.createSlot <= P.maxAge && trade.price <= P.entryMaxX * c.createPrice && pos.cost < P.stakeMax * 1e9 && !pendingBuy) {
+        orders.push({ side: 'buy', quote: P.chunkSol * 1e9 });
+      }
+      return orders;
+    }
+    if (pendingBuy) return orders;
+    if (openCount >= 5) return orders;
+    if (slot - c.createSlot > P.maxAge) return orders;
+    if (trade.price > P.entryMaxX * c.createPrice) return orders;
+    orders.push({ side: 'buy', quote: P.chunkSol * 1e9 });
+    return orders;
+  };
+  f.maxHold = P.maxHold; f.staleSlots = P.staleSlots;
+  return f;
+}
+
+const events = await loadEvents();
+console.log(`loaded ${events.length} events`);
+const sweeps = [
+  ['S take2 stale1000', floorScaleIn({ maxAge: 100, entryMaxX: 1.3, chunkSol: 0.02, stakeMax: 0.2, takeX: 2.0, stopFrac: 0.7, maxHold: 20000, staleSlots: 1000 })],
+  ['S take2 stale500', floorScaleIn({ maxAge: 100, entryMaxX: 1.3, chunkSol: 0.02, stakeMax: 0.2, takeX: 2.0, stopFrac: 0.7, maxHold: 20000, staleSlots: 500 })],
+  ['S take2 stale2000', floorScaleIn({ maxAge: 100, entryMaxX: 1.3, chunkSol: 0.02, stakeMax: 0.2, takeX: 2.0, stopFrac: 0.7, maxHold: 20000, staleSlots: 2000 })],
+  ['S take2 stale1000 hold5000', floorScaleIn({ maxAge: 100, entryMaxX: 1.3, chunkSol: 0.02, stakeMax: 0.2, takeX: 2.0, stopFrac: 0.7, maxHold: 5000, staleSlots: 1000 })],
+  ['S take1.8 stale1000', floorScaleIn({ maxAge: 100, entryMaxX: 1.3, chunkSol: 0.02, stakeMax: 0.2, takeX: 1.8, stopFrac: 0.7, maxHold: 20000, staleSlots: 1000 })],
+  ['S take2.5 stale1000', floorScaleIn({ maxAge: 100, entryMaxX: 1.3, chunkSol: 0.02, stakeMax: 0.2, takeX: 2.5, stopFrac: 0.7, maxHold: 20000, staleSlots: 1000 })],
+  ['S x1.5 take2 stale1000', floorScaleIn({ maxAge: 100, entryMaxX: 1.5, chunkSol: 0.02, stakeMax: 0.2, takeX: 2.0, stopFrac: 0.7, maxHold: 20000, staleSlots: 1000 })],
+  ['S stake.5 take2 stale1000', floorScaleIn({ maxAge: 100, entryMaxX: 1.3, chunkSol: 0.05, stakeMax: 0.5, takeX: 2.0, stopFrac: 0.7, maxHold: 20000, staleSlots: 1000 })],
+  ['S age200 take2 stale1000', floorScaleIn({ maxAge: 200, entryMaxX: 1.3, chunkSol: 0.02, stakeMax: 0.2, takeX: 2.0, stopFrac: 0.7, maxHold: 20000, staleSlots: 1000 })],
+  ['S take2 stale1000 stop.85', floorScaleIn({ maxAge: 100, entryMaxX: 1.3, chunkSol: 0.02, stakeMax: 0.2, takeX: 2.0, stopFrac: 0.85, maxHold: 20000, staleSlots: 1000 })],
+  ['S take2 stale300', floorScaleIn({ maxAge: 100, entryMaxX: 1.3, chunkSol: 0.02, stakeMax: 0.2, takeX: 2.0, stopFrac: 0.7, maxHold: 20000, staleSlots: 300 })],
+  ['S chunk.01 take2 stale1000', floorScaleIn({ maxAge: 100, entryMaxX: 1.3, chunkSol: 0.01, stakeMax: 0.2, takeX: 2.0, stopFrac: 0.7, maxHold: 20000, staleSlots: 1000 })],
+];
+for (const [name, s] of sweeps) {
+  const r = run(events, s);
+  console.log(`${name.padEnd(28)} pnl=${r.pnlSol.toFixed(3)} coins=${r.coins} rt=${r.roundTrips} fills=${r.fills} rej=${r.rejected} done=${r.completed} stop=${r.stopped} stale=${r.stale} takes=${r.takes} flat=${r.flattened} win=${r.winRate.toFixed(2)} top3=${r.top3.toFixed(2)}`);
+}
